@@ -8,7 +8,7 @@ struct MainView: View {
 
 	// Host page vars
 	@State var hostCountStr: String = "0 hosts"
-	@State var refreshTime: String = "Last refreshed at 1/1/1970 12:00 AM"
+	@State var refreshTime: String = ""
 
 	@State var hosts: [IdentifiableHostInfo] = []
 
@@ -25,17 +25,24 @@ struct MainView: View {
 	@State var showLogoutAlert: Bool = false
 
 	@State var isConnecting: Bool = false
+	@State var waitingForApproval: Bool = false
+	@State var retryingConnect: Bool = false
+	@State var connectPolls = 0
 	@State var connectingToName: String = ""
 	@State var pollTimer: Timer?
+	@State var approvalStartedAt: Date?
+	@State var connectStartedAt = Date()
 
 	@State var isRefreshing: Bool = false
+	@State var refreshError: String?
 
 	@State var inSettings: Bool = false
+	@State var sessionExpired: Bool = false
 
 	@State private var lastHostShown: String?
 
 	var busy: Bool {
-		isConnecting || isRefreshing || inSettings
+		isConnecting || inSettings
 	}
 
 	init(_ controller: ContentView?) {
@@ -86,6 +93,8 @@ struct MainView: View {
 								.font(.system(size: 20, weight: .medium))
 							Button(action: refreshHosts, label: { Image(systemName: "arrow.clockwise") })
 								.padding(4)
+								.disabled(isRefreshing)
+								.opacity(isRefreshing ? 0.4 : 1)
 						} else if page == .friends {
 							Text(friendCountStr)
 								.multilineTextAlignment(.center)
@@ -109,10 +118,59 @@ struct MainView: View {
 					// Hosts page
 					ScrollView(.vertical) {
 						VStack {
-							Text(refreshTime)
-								.multilineTextAlignment(.center)
-								.opacity(0.5)
-							if let lastHost = lastHostShown {
+							if sessionExpired {
+								HStack {
+									Text("Your Parsec session expired")
+										.foregroundColor(Color("Foreground"))
+									Spacer()
+									Button(action: logout) {
+										Text("Sign In")
+											.fontWeight(.semibold)
+											.foregroundColor(Color("AccentColor"))
+											.frame(minWidth: 44, minHeight: 44)
+											.contentShape(Rectangle())
+									}
+								}
+								.padding(.horizontal, 12)
+								.padding(.vertical, 2)
+								.background(Rectangle().fill(Color("BackgroundPrompt")))
+								.cornerRadius(8)
+								.frame(maxWidth: 400)
+								.padding(.horizontal)
+							}
+							if let refreshError = refreshError {
+								HStack {
+									Text(refreshError)
+										.foregroundColor(Color("Foreground"))
+									Spacer()
+									Button(action: refreshHosts) {
+										Text("Retry")
+											.fontWeight(.semibold)
+											.foregroundColor(Color("AccentColor"))
+											.frame(minWidth: 44, minHeight: 44)
+											.contentShape(Rectangle())
+									}
+								}
+								.padding(.horizontal, 12)
+								.padding(.vertical, 2)
+								.background(Rectangle().fill(Color("BackgroundPrompt")))
+								.cornerRadius(8)
+								.frame(maxWidth: 400)
+								.padding(.horizontal)
+							}
+							if isRefreshing {
+								HStack(spacing: 8) {
+									ActivityIndicator(isAnimating: $isRefreshing, style: .medium, tint: UIColor(named: "Foreground") ?? .white)
+										.frame(width: 20, height: 20)
+									Text("Refreshing hosts...")
+										.foregroundColor(Color("Foreground"))
+								}
+							} else if !refreshTime.isEmpty {
+								Text(refreshTime)
+									.multilineTextAlignment(.center)
+									.opacity(0.5)
+							}
+							if let lastHost = lastHostShown, !isConnecting {
 								VStack(spacing: 0) {
 									HStack {
 										VStack(alignment: .leading, spacing: 4) {
@@ -125,9 +183,11 @@ struct MainView: View {
 										Spacer()
 										Button(action: reconnectLastHost) {
 											Text("Reconnect")
+												.lineLimit(1)
+												.fixedSize()
 												.foregroundColor(.white)
-												.padding(.horizontal, 12)
-												.padding(.vertical, 6)
+												.padding(.horizontal, 16)
+												.frame(minHeight: 44)
 												.background(Color("AccentColor"))
 												.cornerRadius(8)
 										}
@@ -135,12 +195,13 @@ struct MainView: View {
 											Image(systemName: "xmark")
 												.foregroundColor(Color("Foreground"))
 												.opacity(0.5)
-												.padding(8)
+												.frame(width: 44, height: 44)
+												.contentShape(Rectangle())
 										}
 									}
 									.padding()
 									HStack {
-										Toggle("Auto connect on launch", isOn: Binding(
+										Toggle("Reconnect on app launch", isOn: Binding(
 											get: { SettingsHandler.autoConnectOnLaunch },
 											set: { SettingsHandler.autoConnectOnLaunch = $0 }
 										))
@@ -183,15 +244,14 @@ struct MainView: View {
 											.multilineTextAlignment(.center)
 											.opacity(0.5)
 										Button(action: { connectTo(i) }) {
-											ZStack {
-												Rectangle()
-													.fill(Color("AccentColor"))
-													.cornerRadius(8)
-												Text("Connect")
-													.foregroundColor(.white)
-													.padding(8)
-											}
-											.frame(maxWidth: 100)
+											Text("Connect")
+												.lineLimit(1)
+												.fixedSize()
+												.foregroundColor(.white)
+												.padding(.horizontal, 28)
+												.frame(minHeight: 44)
+												.background(Color("AccentColor"))
+												.cornerRadius(8)
 										}
 									}
 
@@ -211,6 +271,11 @@ struct MainView: View {
 								.frame(maxWidth: 400)
 								.background(Rectangle().fill(Color("BackgroundCard")))
 								.cornerRadius(8)
+								.contextMenu {
+									Button(action: { UIPasteboard.general.string = i.hostname }) {
+										Label("Copy Name", systemImage: "doc.on.doc")
+									}
+								}
 							}
 						}
 						.padding()
@@ -338,6 +403,7 @@ struct MainView: View {
 				.zIndex(1)
 			}
 			.onAppear(perform: initView)
+			.onDisappear { ParsecBackgroundManager.shared.onShortcutReconnect = nil }
 			.disabled(busy) // disable view if busy
 
 			// Settings screen
@@ -345,50 +411,29 @@ struct MainView: View {
 
 			// Loading elements
 			if isConnecting {
-				ZStack {
-					Rectangle() // Darken background
-						.fill(Color.black)
-						.opacity(0.5)
-						.edgesIgnoringSafeArea(.all)
-					VStack {
-						ActivityIndicator(isAnimating: $isConnecting, style: .large, tint: .white)
-							.padding()
-						Text("Requesting connection to \(connectingToName)...")
-							.multilineTextAlignment(.center)
-						Button(action: cancelConnection) {
-							ZStack {
-								Rectangle()
-									.fill(Color("BackgroundButton"))
-									.cornerRadius(8)
-								Text("Cancel")
-									.foregroundColor(.red)
-							}
-						}
-						.frame(maxWidth: 100, maxHeight: 48)
+				VStack(spacing: 12) {
+					ActivityIndicator(isAnimating: $isConnecting, style: .large, tint: .white)
+					Text(waitingForApproval ? "Waiting for \(connectingToName) to approve you..." : retryingConnect ? "\(connectingToName) didn't answer, trying again..." : "Requesting connection to \(connectingToName)...")
+						.font(.system(size: 16, weight: .medium))
+						.foregroundColor(.white)
+						.multilineTextAlignment(.center)
+						.padding(.horizontal)
+					Button(action: cancelConnection) {
+						Text("Cancel")
+							.font(.system(size: 15, weight: .semibold))
+							.foregroundColor(.white)
+							.padding(.horizontal, 20)
+							.frame(minHeight: 44)
+							.background(Color.white.opacity(0.2))
+							.cornerRadius(8)
 					}
-					.padding()
-					.background(Rectangle().fill(Color("BackgroundPrompt")))
-					.cornerRadius(8)
-					.padding()
-				}
-			}
-			if isRefreshing {
-				ZStack {
-					Rectangle() // Darken background
-						.fill(Color.black)
-						.opacity(0.5)
-						.edgesIgnoringSafeArea(.all)
-					VStack {
-						ActivityIndicator(isAnimating: $isRefreshing, style: .large, tint: .white)
-							.padding()
-						Text("Refreshing hosts...")
-							.multilineTextAlignment(.center)
+					.padding(.top, 4)
+					if SettingsHandler.showConnectionLog {
+						ConnectionLogPanel()
 					}
-					.padding()
-					.background(Rectangle().fill(Color("BackgroundPrompt")))
-					.cornerRadius(8)
-					.padding()
 				}
+				.frame(maxWidth: .infinity, maxHeight: .infinity)
+				.background(Color.black.opacity(0.85).edgesIgnoringSafeArea(.all))
 			}
 		}
 		.foregroundColor(Color("Foreground"))
@@ -408,8 +453,23 @@ struct MainView: View {
 			}
 		}
 
-		if SettingsHandler.autoConnectOnLaunch && !isConnecting && !ParsecBackgroundManager.shared.hasActiveConnection, ParsecBackgroundManager.shared.lastPeerId != nil {
-			reconnectLastHost()
+		NetworkWatcher.shared.onReturn = {
+			guard NetworkHandler.clinfo != nil, !ParsecBackgroundManager.shared.hasActiveConnection else { return }
+			refreshHosts()
+			refreshFriends()
+		}
+		NetworkWatcher.shared.start()
+
+		ParsecBackgroundManager.shared.onShortcutReconnect = {
+			if !isConnecting { reconnectLastHost() }
+		}
+		let pending = ParsecBackgroundManager.shared.reconnectPending
+		ParsecBackgroundManager.shared.reconnectPending = false
+
+		NetworkWatcher.shared.whenKnown {
+			if (SettingsHandler.autoConnectOnLaunch && ParsecBackgroundManager.shared.resumeOnLaunch || pending) && !isConnecting && !ParsecBackgroundManager.shared.hasActiveConnection, ParsecBackgroundManager.shared.lastPeerId != nil {
+				reconnectLastHost()
+			}
 		}
 	}
 
@@ -418,6 +478,7 @@ struct MainView: View {
 		let hostname = ParsecBackgroundManager.shared.lastHostname ?? peerId
 		let user = UserInfo(id: 0, name: "", warp: false, team_id: "")
 		let stub = IdentifiableHostInfo(id: peerId, hostname: hostname, user: user, connections: 0)
+		appNote("[connect] last host from the saved id, host list \(hosts.isEmpty ? "not loaded yet" : "loaded")")
 		connectTo(stub)
 	}
 
@@ -427,14 +488,14 @@ struct MainView: View {
 	}
 
 	func refreshHosts() {
+		guard !isRefreshing else { return }
 		withAnimation {
 			isRefreshing = true
 
 			let clinfo = NetworkHandler.clinfo
 			if clinfo == nil {
 				isRefreshing = false
-				baseAlertText = "Error gathering hosts: Invalid session"
-				showBaseAlert = true
+				sessionExpired = true
 				return
 			}
 
@@ -452,15 +513,29 @@ struct MainView: View {
 
 					if let data = data {
 						guard let statusCode = (response as? HTTPURLResponse)?.statusCode else { return }
+						if statusCode == 401 {
+							refreshError = nil
+							sessionExpired = true
+							return
+						}
 						let decoder = JSONDecoder()
 
 						if statusCode == 200 { // 200 OK
-							guard let info: HostInfoList = try? decoder.decode(HostInfoList.self, from: data) else { return }
+							sessionExpired = false
+							guard let info: HostInfoList = try? decoder.decode(HostInfoList.self, from: data) else {
+								refreshError = "Couldn't refresh hosts: bad response"
+								return
+							}
+							refreshError = nil
 							hosts.removeAll()
 							if let datas = info.data {
 								datas.forEach { h in
 									hosts.append(IdentifiableHostInfo(id: h.peer_id, hostname: h.name, user: h.user, connections: h.players))
 								}
+							}
+							if let lastId = ParsecBackgroundManager.shared.lastPeerId, let current = hosts.first(where: { $0.id == lastId }), current.hostname != ParsecBackgroundManager.shared.lastHostname {
+								ParsecBackgroundManager.shared.lastHostname = current.hostname
+								if lastHostShown != nil { lastHostShown = current.hostname }
 							}
 
 							var grammar: String = "hosts"
@@ -471,14 +546,16 @@ struct MainView: View {
 							hostCountStr = "\(hosts.count) \(grammar)"
 
 							let formatter = DateFormatter()
-							formatter.dateFormat = "M/d/yyyy h:mm a"
+							formatter.dateStyle = .short
+							formatter.timeStyle = .short
 							refreshTime = "Last refreshed at \(formatter.string(from: Date()))"
-						} else if statusCode == 403 { // 403 Forbidden
-							guard let info: ErrorInfo = try? decoder.decode(ErrorInfo.self, from: data) else { return }
-
-							baseAlertText = "Error gathering hosts: \(info.error)"
-							showBaseAlert = true
+						} else if statusCode == 403, let info: ErrorInfo = try? decoder.decode(ErrorInfo.self, from: data) { // 403 Forbidden
+							refreshError = "Couldn't refresh hosts: \(info.error)"
+						} else {
+							refreshError = "Couldn't refresh hosts (HTTP \(statusCode))"
 						}
+					} else {
+						refreshError = "Can't reach Parsec"
 					}
 				}
 			}
@@ -505,6 +582,10 @@ struct MainView: View {
 				DispatchQueue.main.async {
 					if let data = data {
 						guard let statusCode = (response as? HTTPURLResponse)?.statusCode else { return }
+						if statusCode == 401 {
+							sessionExpired = true
+							return
+						}
 						let decoder = JSONDecoder()
 
 						if statusCode == 200 { // 200 OK
@@ -542,6 +623,10 @@ struct MainView: View {
 				DispatchQueue.main.async {
 					if let data = data {
 						guard let statusCode = (response as? HTTPURLResponse)?.statusCode else { return }
+						if statusCode == 401 {
+							sessionExpired = true
+							return
+						}
 						let decoder = JSONDecoder()
 
 						if statusCode == 200 { // 200 OK
@@ -572,40 +657,122 @@ struct MainView: View {
 		}
 	}
 
-	func connectTo(_ who: IdentifiableHostInfo) {
+	func connectTo(_ who: IdentifiableHostInfo, retried: Bool = false) {
+		if NetworkWatcher.shared.noNetwork {
+			appNote("[connect] no network, not trying")
+			withAnimation {
+				isConnecting = false
+				waitingForApproval = false
+				retryingConnect = false
+			}
+			baseAlertText = "No network connection"
+			showBaseAlert = true
+			return
+		}
+
+		if let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).flatMap({ $0.windows }).first(where: { $0.isKeyWindow }) {
+			let scale = window.screen.nativeScale
+			ParsecResolution.updateClientResolution(width: Int(window.bounds.width * scale), height: Int(window.bounds.height * scale))
+		} else {
+			// no key window yet on a launch reconnect, without this it asks the host for 3840x2160
+			let screen = UIScreen.main
+			let scale = screen.nativeScale
+			ParsecResolution.updateClientResolution(width: Int(screen.bounds.width * scale), height: Int(screen.bounds.height * scale))
+		}
+
 		pollTimer?.invalidate()
 		pollTimer = nil
 		CParsec.initialize()
+		DataManager.model.reset()
+		ParsecBackgroundManager.shared.reconnectAttempts = 0
 		connectingToName = who.hostname
-		ParsecBackgroundManager.shared.lastHostname = who.hostname
+		retryingConnect = retried
 		withAnimation { isConnecting = true }
 
-		var status = CParsec.connect(who.id)
+		connectStartedAt = Date()
+		let status = CParsec.connect(who.id)
+		appNote("[connect] started, status \(status.rawValue)")
+		connectPolls = 0
+		approvalStartedAt = nil
 
 		// Polling status
-		pollTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { timer in
-			status = CParsec.getStatus()
-
-			if status == PARSEC_CONNECTING { return } // wait
-
-			withAnimation { isConnecting = false }
-
-			if status == PARSEC_OK {
-				if let c = controller {
-					c.setView(.parsec)
-				}
-			} else {
-				CParsec.disconnect()
-				baseAlertText = status.readable(connecting: true)
-				showBaseAlert = true
+		pollTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+			MainActor.assumeIsolated {
+				pollConnect(who)
 			}
-
-			timer.invalidate()
 		}
 	}
 
+	func pollConnect(_ who: IdentifiableHostInfo) {
+		let status = CParsec.getStatus()
+		connectPolls += 1
+
+		if let err = CParsec.setupError, err.at > connectStartedAt, status == PARSEC_CONNECTING || status == CONNECT_WRN_APPROVAL {
+			CParsec.setupError = nil
+			appNote("[connect] sdk setup failed after \(connectPolls) polls, retried \(retryingConnect): \(err.line)")
+			retryOrGiveUp(who)
+			return
+		}
+
+		if status == PARSEC_CONNECTING { return } // wait
+
+		if status == CONNECT_WRN_APPROVAL {
+			if approvalStartedAt == nil {
+				appNote("[connect] status \(status.rawValue) after \(connectPolls) polls, retried \(retryingConnect)")
+				if connectPolls >= 20 {
+					retryOrGiveUp(who)
+					return
+				}
+			}
+			let started = approvalStartedAt ?? Date()
+			approvalStartedAt = started
+			if !waitingForApproval { withAnimation { waitingForApproval = true } }
+			if Date().timeIntervalSince(started) < 60 { return }
+		}
+
+		withAnimation {
+			isConnecting = false
+			waitingForApproval = false
+			retryingConnect = false
+		}
+		appNote("[connect] result \(status.rawValue)")
+
+		if status == PARSEC_OK {
+			ParsecBackgroundManager.shared.connectionDidGoLive(peerId: who.id, hostname: hosts.first(where: { $0.id == who.id })?.hostname ?? who.hostname)
+			if let c = controller {
+				c.setView(.parsec)
+			}
+		} else {
+			CParsec.disconnect()
+			baseAlertText = status.readable(connecting: true)
+			showBaseAlert = true
+		}
+
+		pollTimer?.invalidate()
+	}
+
+	func retryOrGiveUp(_ who: IdentifiableHostInfo) {
+		pollTimer?.invalidate()
+		CParsec.disconnect()
+		if !retryingConnect {
+			connectTo(who, retried: true)
+			return
+		}
+		withAnimation {
+			isConnecting = false
+			retryingConnect = false
+		}
+		baseAlertText = "\(who.hostname) didn't answer the connection request"
+		showBaseAlert = true
+	}
+
 	func cancelConnection() {
-		withAnimation { isConnecting = false }
+		appNote("[connect] cancelled")
+		withAnimation {
+			isConnecting = false
+			waitingForApproval = false
+			retryingConnect = false
+		}
 
 		CParsec.disconnect()
 

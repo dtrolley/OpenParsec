@@ -4,6 +4,65 @@ import UIKit
 import os
 
 let sdkLog = OSLog(subsystem: "com.aigch.OpenParsec", category: "sdk")
+let appLog = OSLog(subsystem: "com.aigch.OpenParsec", category: "app")
+
+final class ConnectionLog: ObservableObject {
+	static let shared = ConnectionLog()
+
+	private struct Entry {
+		var time: String
+		let text: String
+		var count: Int
+	}
+
+	@Published private(set) var lines: [String] = []
+	private var entries: [Entry] = []
+	private let lock = NSLock()
+	private var pending: [(time: String, text: String)] = []
+	private var flushScheduled = false
+	private let clock: DateFormatter = {
+		let f = DateFormatter()
+		f.dateFormat = "HH:mm:ss.S"
+		return f
+	}()
+
+	func add(_ text: String) {
+		let time = clock.string(from: Date())
+		lock.lock()
+		pending.append((time, text))
+		let schedule = !flushScheduled
+		flushScheduled = true
+		lock.unlock()
+		if schedule {
+			DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self.flush() }
+		}
+	}
+
+	private func flush() {
+		lock.lock()
+		let fresh = pending
+		pending.removeAll()
+		flushScheduled = false
+		lock.unlock()
+		for item in fresh {
+			if let last = entries.indices.last, entries[last].text == item.text {
+				entries[last].count += 1
+				entries[last].time = item.time
+			} else {
+				entries.append(Entry(time: item.time, text: item.text, count: 1))
+			}
+		}
+		if entries.count > 200 {
+			entries.removeFirst(entries.count - 200)
+		}
+		lines = entries.map { "\($0.time) \($0.text)\($0.count > 1 ? " x\($0.count)" : "")" }
+	}
+}
+
+func appNote(_ text: String) {
+	os_log("%{public}@", log: appLog, text)
+	ConnectionLog.shared.add(text)
+}
 
 enum RendererType: Int {
 	case opengl
@@ -26,6 +85,12 @@ enum RightClickPosition: Int {
 	case secondFinger
 }
 
+enum MenuSwipeEdge: Int {
+	case left
+	case right
+	case off
+}
+
 struct KeyBoardKeyEvent {
 	var input: UIKey?
 	var isPressBegin: Bool
@@ -46,13 +111,28 @@ class ParsecSDKBridge: ParsecService {
 
 	public var clientWidth: Float = 1920
 	public var clientHeight: Float = 1080
+	private var hasFrame = false
 
 	public var netProtocol: Int32 = 1
 	public var mediaContainer: Int32 = 0
 	public var pngCursor: Bool = false
-	private var pollGeneration = 0
+	private let generationLock = NSLock()
+	private var currentGeneration = 0
+	private var pollGeneration: Int {
+		get {
+			generationLock.lock()
+			defer { generationLock.unlock() }
+			return currentGeneration
+		}
+		set {
+			generationLock.lock()
+			currentGeneration = newValue
+			generationLock.unlock()
+		}
+	}
 	var didSetResolution = false
 	private var didReleaseOnConnect = false
+	private var capsLock = false
 
 	public var mouseInfo = MouseInfo()
 
@@ -63,7 +143,13 @@ class ParsecSDKBridge: ParsecService {
 
 		ParsecSetLogCallback(
 			{ (level, msg, _) in
-				os_log("%{public}@", log: sdkLog, type: .debug, "[\(level == LOG_DEBUG ? "D" : "I")] \(String(cString: msg!))")
+				let line = "[\(level == LOG_DEBUG ? "D" : "I")] \(String(cString: msg!))"
+				os_log("%{public}@", log: sdkLog, type: level == LOG_DEBUG ? .info : .default, line)
+				ConnectionLog.shared.add("sdk \(line)")
+				if line.contains("signal_") && line.contains("] = -") {
+					let at = Date()
+					DispatchQueue.main.async { CParsec.setupError = (line, at) }
+				}
 			}, nil)
 
 		audio_init(&_audio)
@@ -73,7 +159,9 @@ class ParsecSDKBridge: ParsecService {
 		do {
 			let reservedCfg = ["ssHost": "kessel-ws.parsec.app"]
 			let json = JSONEncoder()
-			try json.encode(reservedCfg).withUnsafeBytes { (jsonStrBPtr: UnsafeRawBufferPointer) in
+			var jsonData = try json.encode(reservedCfg)
+			jsonData.append(0)
+			jsonData.withUnsafeBytes { (jsonStrBPtr: UnsafeRawBufferPointer) in
 				guard let jsonStrPtr = jsonStrBPtr.baseAddress else {
 					return
 				}
@@ -98,13 +186,11 @@ class ParsecSDKBridge: ParsecService {
         // Use saved resolution from SettingsHandler
 		parsecClientCfg.video.0.resolutionX = Int32(SettingsHandler.resolution.width)
 		parsecClientCfg.video.0.resolutionY = Int32(SettingsHandler.resolution.height)
-		parsecClientCfg.video.0.decoderCompatibility = SettingsHandler.decoderCompatibility
 		parsecClientCfg.video.0.decoderH265 = SettingsHandler.decoder == .h265
 
 		parsecClientCfg.video.1.decoderIndex = 1
 		parsecClientCfg.video.1.resolutionX = Int32(SettingsHandler.resolution.width)
 		parsecClientCfg.video.1.resolutionY = Int32(SettingsHandler.resolution.height)
-		parsecClientCfg.video.1.decoderCompatibility = SettingsHandler.decoderCompatibility
 		parsecClientCfg.video.1.decoderH265 = SettingsHandler.decoder == .h265
 
 		parsecClientCfg.mediaContainer = 0
@@ -118,7 +204,7 @@ class ParsecSDKBridge: ParsecService {
 		let status = ParsecClientConnect(_parsec, &parsecClientCfg, NetworkHandler.clinfo?.session_id, peerID)
 
 		if status == PARSEC_OK || status == PARSEC_CONNECTING {
-			ParsecBackgroundManager.shared.connectionDidStart(peerId: peerID)
+			ParsecBackgroundManager.shared.connectionDidStart()
 		}
 
 		return status
@@ -138,8 +224,10 @@ class ParsecSDKBridge: ParsecService {
 	func reconnect(_ peerID: String) -> ParsecStatus {
 		sendReleaseMessage()
 		pollGeneration += 1
+		didSetResolution = false
 		ParsecClientDisconnect(_parsec)
 		audio_clear(&_audio)
+		audio_hold(false, _audioPtr)
 		ParsecBackgroundManager.shared.connectionDidEnd()
 		let status = connect(peerID)
 		if status != PARSEC_OK && status != PARSEC_CONNECTING {
@@ -152,15 +240,24 @@ class ParsecSDKBridge: ParsecService {
 		var msg = ParsecMessage()
 		msg.type = MESSAGE_RELEASE
 		ParsecClientSendMessage(_parsec, &msg)
+		isVirtualShiftOn = false
+		DispatchQueue.main.async {
+			NotificationCenter.default.post(name: NSNotification.Name("ParsecInputReleased"), object: nil)
+		}
 	}
 
 	@discardableResult
 	func pause(video: Bool = true, audio: Bool = true) -> ParsecStatus {
-		return ParsecClientPause(_parsec, video, audio)
+		let status = ParsecClientPause(_parsec, video, audio)
+		if audio {
+			audio_hold(true, _audioPtr)
+		}
+		return status
 	}
 
 	@discardableResult
 	func resume() -> ParsecStatus {
+		audio_hold(false, _audioPtr)
 		return ParsecClientPause(_parsec, false, false)
 	}
 
@@ -171,8 +268,10 @@ class ParsecSDKBridge: ParsecService {
 
 	func getStatusEx(_ pcs: inout ParsecClientStatus) -> ParsecStatus {
 		let ans = ParsecClientGetStatus(_parsec, &pcs)
-		self.hostHeight = Float(pcs.decoder.0.height)
-		self.hostWidth = Float(pcs.decoder.0.width)
+		if pcs.decoder.0.width > 0 && pcs.decoder.0.height > 0 {
+			self.hostHeight = Float(pcs.decoder.0.height)
+			self.hostWidth = Float(pcs.decoder.0.width)
+		}
 
 		// the teardown release may not have made it out, this one goes over a socket we know is live
 		if ans == PARSEC_OK && !didReleaseOnConnect {
@@ -187,10 +286,32 @@ class ParsecSDKBridge: ParsecService {
 
 		ParsecClientSetDimensions(_parsec, UInt8(DEFAULT_STREAM), UInt32(width), UInt32(height), Float(scale))
 
+		let oldSize = CGSize(width: CGFloat(clientWidth), height: CGFloat(clientHeight))
 		clientWidth = Float(width)
 		clientHeight = Float(height)
-		mouseInfo.mouseX = Int32(width / 2)
-		mouseInfo.mouseY = Int32(height / 2)
+		guard hasFrame, oldSize.width > 0, oldSize.height > 0 else {
+			hasFrame = true
+			mouseInfo.mouseX = Int32(width / 2)
+			mouseInfo.mouseY = Int32(height / 2)
+			return
+		}
+		let moved = carryCursor(CGPoint(x: CGFloat(mouseInfo.mouseX), y: CGFloat(mouseInfo.mouseY)), from: oldSize, to: CGSize(width: width, height: height))
+		mouseInfo.mouseX = Int32(moved.x.rounded())
+		mouseInfo.mouseY = Int32(moved.y.rounded())
+	}
+
+	private func carryCursor(_ point: CGPoint, from old: CGSize, to new: CGSize) -> CGPoint {
+		let host = CGSize(width: CGFloat(hostWidth), height: CGFloat(hostHeight))
+		guard host.width > 0, host.height > 0 else {
+			return CGPoint(x: point.x * new.width / old.width, y: point.y * new.height / old.height)
+		}
+		let oldScale = min(old.width / host.width, old.height / host.height)
+		let newScale = min(new.width / host.width, new.height / host.height)
+		let hostX = (point.x - (old.width - host.width * oldScale) / 2) / oldScale
+		let hostY = (point.y - (old.height - host.height * oldScale) / 2) / oldScale
+		let x = hostX * newScale + (new.width - host.width * newScale) / 2
+		let y = hostY * newScale + (new.height - host.height * newScale) / 2
+		return CGPoint(x: min(max(x, 0), new.width), y: min(max(y, 0), new.height))
 	}
 
 	// timeout in ms, 16 == 60 FPS, 8 == 120 FPS, etc.
@@ -203,19 +324,19 @@ class ParsecSDKBridge: ParsecService {
 		ParsecClientGLDestroy(_parsec, UInt8(DEFAULT_STREAM))
 	}
 
-	/*static func renderMetalFrame(_ queue:inout MTLCommandQueue, _ texturePtr: UnsafeMutablePointer<UnsafeMutableRawPointer?>, timeout: UInt32 = 16) // timeout in ms, 16 == 60 FPS, 8 == 120 FPS, etc.
-	 {
-	 ParsecClientMetalRenderFrame(_parsec, UInt8(DEFAULT_STREAM), &queue, texturePtr, nil, nil, timeout)
-	 }*/
-
-	func pollAudio(timeout: UInt32 = 16) { // timeout in ms, 16 == 60 FPS, 8 == 120 FPS, etc.
-		ParsecClientPollAudio(_parsec, audio_cb, timeout, _audioPtr)
+	func pollFrame(timeout: UInt32, callback: ParsecFrameCallback, opaque: UnsafeRawPointer) -> ParsecStatus {
+		ParsecClientPollFrame(_parsec, UInt8(DEFAULT_STREAM), callback, timeout, opaque)
 	}
 
-	var getFirstCursor = false
+	@discardableResult
+	func pollAudio(timeout: UInt32 = 16) -> ParsecStatus { // timeout in ms, 16 == 60 FPS, 8 == 120 FPS, etc.
+		return ParsecClientPollAudio(_parsec, audio_cb, timeout, _audioPtr)
+	}
+
 	var mousePositionRelative = false
 
-	func pollEvent(timeout: UInt32 = 16) { // timeout in ms, 16 == 60 FPS, 8 == 120 FPS, etc.
+	@discardableResult
+	func pollEvent(timeout: UInt32 = 16, sawCursor: inout Bool) -> Bool { // timeout in ms, 16 == 60 FPS, 8 == 120 FPS, etc.
 		var e: ParsecClientEvent!
 		var _event = ParsecClientEvent()
 		var pollSuccess = false
@@ -224,10 +345,10 @@ class ParsecSDKBridge: ParsecService {
 			e = _eventPtr.pointee
 		})
 		if !pollSuccess {
-			return
+			return ParsecClientGetStatus(_parsec, nil) != PARSEC_OK
 		}
 		if e.type == CLIENT_EVENT_CURSOR {
-			handleCursorEvent(event: e.cursor)
+			handleCursorEvent(event: e.cursor, sawCursor: &sawCursor)
 		} else if e.type == CLIENT_EVENT_USER_DATA {
 			handleUserDataEvent(event: e.userData)
 		} else if e.type == CLIENT_EVENT_STREAM {
@@ -237,6 +358,7 @@ class ParsecSDKBridge: ParsecService {
 		} else if e.type == CLIENT_EVENT_UNBLOCKED {
 			DispatchQueue.main.async { DataManager.model.isBlocked = false }
 		}
+		return false
 	}
 
 	func handleUserDataEvent(event: ParsecClientUserDataEvent) {
@@ -260,8 +382,15 @@ class ParsecSDKBridge: ParsecService {
 					}
 					if !self.didSetResolution {
 						self.didSetResolution = true
+						if DataManager.model.hostDefaultBitrate == 0 {
+							DataManager.model.hostDefaultBitrate = DataManager.model.bitrate
+						}
 						DataManager.model.resolutionX = SettingsHandler.resolution.width
 						DataManager.model.resolutionY = SettingsHandler.resolution.height
+						DataManager.model.constantFps = SettingsHandler.constantFps
+						if SettingsHandler.bitrate > 0 {
+							DataManager.model.bitrate = SettingsHandler.bitrate
+						}
 						self.updateHostVideoConfig()
 					}
 				}
@@ -287,13 +416,13 @@ class ParsecSDKBridge: ParsecService {
 
 	}
 
-	func handleCursorEvent(event: ParsecClientCursorEvent) {
+	func handleCursorEvent(event: ParsecClientCursorEvent, sawCursor: inout Bool) {
 		let prevHidden = mouseInfo.cursorHidden
 		mouseInfo.cursorHidden = event.cursor.hidden
 		mouseInfo.mousePositionRelative = event.cursor.relative
 
-		if event.cursor.imageUpdate || !getFirstCursor {
-			getFirstCursor = true
+		if event.cursor.imageUpdate || !sawCursor {
+			sawCursor = true
 			let imgKey = event.key
 			let pointer = ParsecGetBuffer(_parsec, imgKey)
 			if pointer == nil {
@@ -302,6 +431,10 @@ class ParsecSDKBridge: ParsecService {
 			let size = event.cursor.size
 			let width = event.cursor.width
 			let height = event.cursor.height
+			guard width > 0, height > 0, Int(size) >= Int(width) * Int(height) * 4 else {
+				ParsecFree(pointer)
+				return
+			}
 			mouseInfo.cursorWidth = Int(width)
 			mouseInfo.cursorHeight = Int(height)
 
@@ -317,9 +450,8 @@ class ParsecSDKBridge: ParsecService {
 			let render: CGColorRenderingIntent = CGColorRenderingIntent.defaultIntent
 			let rgbColorSpace = CGColorSpaceCreateDeviceRGB()
 			let bitmapInfo: CGBitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue)
-			let providerRef: CGDataProvider? = CGDataProvider(data: NSData(bytes: pointer, length: Int(size)))
-			let cgimage: CGImage? = CGImage(width: Int(width), height: Int(height), bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: Int(width) * elmentLength, space: rgbColorSpace, bitmapInfo: bitmapInfo, provider: providerRef!, decode: nil, shouldInterpolate: true, intent: render)
-			if cgimage != nil {
+			if let providerRef = CGDataProvider(data: NSData(bytes: pointer, length: Int(size))),
+				let cgimage = CGImage(width: Int(width), height: Int(height), bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: Int(width) * elmentLength, space: rgbColorSpace, bitmapInfo: bitmapInfo, provider: providerRef, decode: nil, shouldInterpolate: true, intent: render) {
 				mouseInfo.cursorImg = cgimage
 			}
 			ParsecFree(pointer)
@@ -337,13 +469,11 @@ class ParsecSDKBridge: ParsecService {
 		parsecClientCfg.video.0.decoderIndex = 1
 		parsecClientCfg.video.0.resolutionX = 0
 		parsecClientCfg.video.0.resolutionY = 0
-		parsecClientCfg.video.0.decoderCompatibility = SettingsHandler.decoderCompatibility
 		parsecClientCfg.video.0.decoderH265 = SettingsHandler.decoder == .h265
 
 		parsecClientCfg.video.1.decoderIndex = 1
 		parsecClientCfg.video.1.resolutionX = 0
 		parsecClientCfg.video.1.resolutionY = 0
-		parsecClientCfg.video.1.decoderCompatibility = SettingsHandler.decoderCompatibility
 		parsecClientCfg.video.1.decoderH265 = SettingsHandler.decoder == .h265
 
 		parsecClientCfg.mediaContainer = mediaContainer
@@ -452,12 +582,14 @@ class ParsecSDKBridge: ParsecService {
 		ParsecClientSendMessage(_parsec, &keyboardMessagePress)
 
 		// add release delay in case some games ignore instant key release
-		DispatchQueue.global().asyncAfter(deadline: .now() + 0.02) {
-			keyboardMessagePress.keyboard = ParsecKeyboardMessage(code: keyCode, mod: MOD_NONE, pressed: false, __pad: (0, 0, 0))
-			ParsecClientSendMessage(self._parsec, &keyboardMessagePress)
+		DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) {
+			var release = ParsecMessage()
+			release.type = MESSAGE_KEYBOARD
+			release.keyboard = ParsecKeyboardMessage(code: keyCode, mod: MOD_NONE, pressed: false, __pad: (0, 0, 0))
+			ParsecClientSendMessage(self._parsec, &release)
 			if sendShift {
-				keyboardMessagePress.keyboard = ParsecKeyboardMessage(code: KEY_LSHIFT, mod: MOD_NONE, pressed: false, __pad: (0, 0, 0))
-				ParsecClientSendMessage(self._parsec, &keyboardMessagePress)
+				release.keyboard = ParsecKeyboardMessage(code: KEY_LSHIFT, mod: MOD_NONE, pressed: false, __pad: (0, 0, 0))
+				ParsecClientSendMessage(self._parsec, &release)
 			}
 		}
 	}
@@ -490,6 +622,8 @@ class ParsecSDKBridge: ParsecService {
 		keyboardMessagePress.type = MESSAGE_KEYBOARD
 		keyboardMessagePress.keyboard.code = ParsecKeycode(UInt32(KeyCodeTranslators.uiKeyCodeToInt(key: event.input?.keyCode ?? UIKeyboardHIDUsage.keyboardErrorUndefined)))
 		keyboardMessagePress.keyboard.pressed = event.isPressBegin
+		capsLock = event.input?.modifierFlags.contains(.alphaShift) == true
+		keyboardMessagePress.keyboard.mod = capsLock ? MOD_CAPS : MOD_NONE
 		ParsecClientSendMessage(_parsec, &keyboardMessagePress)
 	}
 
@@ -499,6 +633,7 @@ class ParsecSDKBridge: ParsecService {
 		keyboardMessagePress.type = MESSAGE_KEYBOARD
 		keyboardMessagePress.keyboard.code = ParsecKeycode(keyCode)
 		keyboardMessagePress.keyboard.pressed = pressed
+		keyboardMessagePress.keyboard.mod = capsLock ? MOD_CAPS : MOD_NONE
 		ParsecClientSendMessage(_parsec, &keyboardMessagePress)
 	}
 	
@@ -553,13 +688,18 @@ class ParsecSDKBridge: ParsecService {
 
 		let audio = DispatchWorkItem { [weak self] in
 			while let self = self, self.pollGeneration == generation {
-				self.pollAudio()
+				if self.pollAudio() == PARSEC_NOT_RUNNING {
+					usleep(50_000)
+				}
 			}
 		}
 
 		let event = DispatchWorkItem { [weak self] in
+			var sawCursor = false
 			while let self = self, self.pollGeneration == generation {
-				self.pollEvent()
+				if self.pollEvent(sawCursor: &sawCursor) {
+					usleep(50_000)
+				}
 			}
 		}
 
